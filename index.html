@@ -383,7 +383,8 @@ function abrirDemo(ejemplo){
 const local={ // copia en el computador principal para no volver a descargar todo el historial
   abrir(n){return new Promise((ok,mal)=>{const r=indexedDB.open(n,1);r.onupgradeneeded=()=>r.result.createObjectStore('movs',{keyPath:'id'});r.onsuccess=()=>{this.b=r.result;ok()};r.onerror=()=>mal(r.error)})},
   todos(){return new Promise(ok=>{const r=this.b.transaction('movs').objectStore('movs').getAll();r.onsuccess=()=>ok(r.result);r.onerror=()=>ok([])})},
-  poner(ms){if(!this.b||!ms.length)return;const s=this.b.transaction('movs','readwrite').objectStore('movs');ms.forEach(m=>s.put(m))}
+  poner(ms){if(!this.b||!ms.length)return;const s=this.b.transaction('movs','readwrite').objectStore('movs');ms.forEach(m=>s.put(m))},
+  quitar(ids){if(!this.b||!ids.length)return;const s=this.b.transaction('movs','readwrite').objectStore('movs');ids.forEach(i=>s.delete(i))}
 };
 function mensajeError(e){
   const c=e&&e.code||'';
@@ -392,7 +393,7 @@ function mensajeError(e){
   if(/network|unavailable/.test(c))return 'No hay conexión a internet.';
   if(/permission-denied/.test(c))return 'Firebase no dio permiso. Revisa que las reglas estén publicadas y que los usuarios se llamen igual.';
   if(/resource-exhausted/.test(c))return 'Se llegó al límite gratis de Firebase por hoy. Se renueva mañana.';
-  if(/unauthorized-domain/.test(c))return 'Falta autorizar tu dominio de GitHub en Firebase.';
+  if(/unauthorized-domain/.test(c))return 'Falta autorizar esta dirección en Firebase.';
   return 'Error: '+(e&&e.message||e);
 }
 async function iniciarFirebase(cfg){
@@ -401,7 +402,8 @@ async function iniciarFirebase(cfg){
   const app=A.initializeApp(cfg.firebase),auth=U.getAuth(app);
   const fs=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})});
   const falla=e=>{console.error(e);avisar(mensajeError(e))};
-  let bajas=[];
+  let bajas=[],desde=0; // «desde»: hora en que la dueña dejó todo en cero; lo anterior ya no cuenta en ningún equipo
+  const viejo=m=>m.mod&&m.mod<desde;
   const rolDe=c=>Object.keys(cfg.usuarios).find(k=>correoDe(cfg.usuarios[k])===String(c).toLowerCase());
   U.onAuthStateChanged(auth,async u=>{
     bajas.forEach(f=>f());bajas=[];S.movs.clear();S.cierres.clear();S.avisos.clear();S.listo=false;db=null;S.rol=null;
@@ -428,11 +430,11 @@ async function iniciarFirebase(cfg){
       }
     }
     bajas.push(F.onSnapshot(F.query(col,F.where('mod','>',F.Timestamp.fromMillis(Math.max(0,ultimo-6e4))),F.orderBy('mod')),s=>{
-      const g=[];s.docChanges().forEach(c=>{if(c.type==='removed')return;const m=mov(c.doc);S.movs.set(m.id,m);if(!c.doc.metadata.hasPendingWrites)g.push(m)});
+      const g=[];s.docChanges().forEach(c=>{if(c.type==='removed')return;const m=mov(c.doc);if(viejo(m))return;S.movs.set(m.id,m);if(!c.doc.metadata.hasPendingWrites)g.push(m)});
       if(jefe)local.poner(g);S.listo=true;refrescar();
     },falla));
-    bajas.push(F.onSnapshot(F.query(F.collection(fs,'cierres'),F.orderBy('fecha','desc'),F.limit(jefe?800:6)),s=>{s.docChanges().forEach(c=>S.cierres.set(c.doc.id,c.doc.data()));if(!S.toco&&S.rol==='admin'&&actual==='abrir'&&estadoCaja()==='abierta')ir(innerWidth<700?'foto':'registrar');S.toco=true;refrescar()},falla));
-    bajas.push(F.onSnapshot(F.doc(fs,'ajustes','general'),d=>{S.aj={...AJ0,...(d.data()||{})};refrescar()},falla));
+    bajas.push(F.onSnapshot(F.query(F.collection(fs,'cierres'),F.orderBy('fecha','desc'),F.limit(jefe?800:6)),s=>{s.docChanges().forEach(c=>c.type==='removed'?S.cierres.delete(c.doc.id):S.cierres.set(c.doc.id,c.doc.data()));if(!S.toco&&S.rol==='admin'&&actual==='abrir'&&estadoCaja()==='abierta')ir(innerWidth<700?'foto':'registrar');S.toco=true;refrescar()},falla));
+    bajas.push(F.onSnapshot(F.doc(fs,'ajustes','general'),d=>{S.aj={...AJ0,...(d.data()||{})};const i=S.aj.inicio;delete S.aj.inicio;if(i&&i.toMillis()!==desde){desde=i.toMillis();const x=[...S.movs.values()].filter(viejo).map(m=>m.id);x.forEach(k=>S.movs.delete(k));if(jefe)local.quitar(x)}refrescar()},falla));
     if(jefe)bajas.push(F.onSnapshot(F.query(F.collection(fs,'avisos'),F.where('usado','==',false)),s=>{
       s.docChanges().forEach(c=>{
         if(c.type==='removed'){S.avisos.delete(c.doc.id);return}
@@ -476,6 +478,19 @@ async function iniciarFirebase(cfg){
     ajustes(d){F.setDoc(D('ajustes','general'),d,{merge:true}).catch(falla)},
     aviso(id,p){F.updateDoc(D('avisos',id),p).catch(falla)},
     async purgar(dias){let n=0;for(;;){const s=await F.getDocs(F.query(F.collection(fs,'fotos'),F.where('ms','<',Date.now()-dias*864e5),F.limit(100)));if(!s.docs.length)return n;const b=F.writeBatch(fs);s.docs.forEach(d=>b.delete(d.ref));await b.commit();n+=s.docs.length}},
+    async cero(){
+      if(!S.red)throw new Error('necesitas internet para borrar.');
+      const antes=moviendo;moviendo=true;
+      try{
+        await F.setDoc(D('ajustes','general'),{inicio:sello()},{merge:true});
+        for(const n of['fotos','avisos','cierres','movimientos'])for(;;){
+          const s=await F.getDocsFromServer(F.query(F.collection(fs,n),F.limit(300)));if(!s.docs.length)break;
+          const b=F.writeBatch(fs);s.docs.forEach(d=>b.delete(d.ref));await b.commit();
+        }
+        S.fotosPend=0;
+      }finally{moviendo=antes}
+    },
+    enUso:()=>F.setDoc(D('ajustes','general'),{enUso:true},{merge:true}),
     salir:()=>U.signOut(auth)
   });
   window.entrarCon=(c,k)=>U.signInWithEmailAndPassword(auth,correoDe(c),k);
@@ -891,12 +906,12 @@ reportes(p){
   c.addEventListener('click',e=>{
     const s=e.target.closest('[data-k]');if(s){st.t=s.dataset.k;$$('[data-k]',c).forEach(b=>b.setAttribute('aria-pressed',b===s));return pinta()}
     const n=e.target.closest('[data-n]');if(n){const d=+n.dataset.n;if(st.t==='dia')st.dia=sumaDias(st.dia,d);else if(st.t==='mes')st.mes=sumaMes(st.mes,d);else st.anio=String(+st.anio+d);return pinta()}
-    if(e.target.closest('[data-i]')){if(VISTA)return avisar('Imprimir y PDF funcionan en tu link de GitHub, no en esta vista previa.');print()}
+    if(e.target.closest('[data-i]')){if(VISTA)return avisar('Imprimir y PDF funcionan en tu link, no en esta vista previa.');print()}
     if(e.target.closest('[data-x]'))excel();
   });
   c.addEventListener('change',e=>{if(e.target.matches('input')&&e.target.value){st[st.t]=e.target.value;pinta()}});
   async function excel(){
-    if(VISTA)return avisar('El Excel se descarga desde tu link de GitHub, no en esta vista previa.');
+    if(VISTA)return avisar('El Excel se descarga desde tu link, no en esta vista previa.');
     try{if(!window.XLSX)await cargarScript('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js')}catch(e){return avisar('No se pudo cargar el Excel. Revisa el internet.')}
     const ms=de().sort((a,b)=>a.ts-b.ts),r=sumar(ms),W=XLSX.utils.book_new();
     const hoja=(n,f,w)=>{const h=XLSX.utils.aoa_to_sheet(f);h['!cols']=w.map(x=>({wch:x}));for(const k in h)if(k[0]!=='!'&&h[k].t==='n')h[k].z='#,##0';XLSX.utils.book_append_sheet(W,h,n)};
@@ -916,12 +931,24 @@ ajustes(p){
   const f=$('form',el);['nombre','titular','cuenta'].forEach(k=>f[k].value=S.aj[k]||'');f.catVenta.value=S.aj.catVenta.join('\n');f.catGasto.value=S.aj.catGasto.join('\n');f.tarjeta.checked=S.aj.tarjeta;inputPlata(f.base);f.base.value=S.aj.base.toLocaleString('es-CO');
   const ls=(t,d)=>{const x=[...new Set(t.split('\n').map(s=>s.trim()).filter(Boolean))].slice(0,30);return x.length?x:d};
   f.onsubmit=e=>{e.preventDefault();db.ajustes({nombre:f.nombre.value.trim()||AJ0.nombre,titular:f.titular.value.trim(),cuenta:f.cuenta.value.trim(),catVenta:ls(f.catVenta.value,AJ0.catVenta),catGasto:ls(f.catGasto.value,AJ0.catGasto),tarjeta:f.tarjeta.checked,base:digitos(f.base.value)||AJ0.base});avisar('Ajustes guardados.')};
+  let pc=null;
+  if(!S.demo){const z=crear(p,'<section class="panel"><h2>Empezar de cero</h2><div data-z></div></section>');let v;
+    pc=()=>{if(v===!!S.aj.enUso)return;v=!!S.aj.enUso;$('[data-z]',z).innerHTML=v?'<p>La panadería ya está usando la app de verdad, así que las ventas no se pueden borrar. Si algo quedó mal, se anula en Movimientos.</p>':'<p style="margin-bottom:10px">Mientras haces pruebas, puedes borrar todo las veces que quieras. El día que empiecen de verdad, borra las pruebas y toca el segundo botón: así nadie puede borrar las ventas.</p><div class="fila"><button class="no" data-cero>Borrar todo y empezar de cero</button><button data-uso>Ya empezamos de verdad</button></div>'};pc();
+    z.onclick=async e=>{const b=e.target.closest('button');if(!b)return;
+      if(b.matches('[data-cero]')){
+        const r=await preguntar('Borrar todo y empezar de cero','<p>Se borran para siempre las ventas, los gastos, los turnos y los avisos, en todos los equipos. Los usuarios y los ajustes quedan igual. Las fotos que ya pasaron a Drive se borran a mano allá.</p><label class="c" style="margin-top:10px"><span>Para confirmar, escribe BORRAR</span><input name="ok" autocomplete="off"></label>',[['Volver',''],['Borrar todo','si','no']]);
+        if(r.v!=='si')return;if(String(r.ok).trim().toUpperCase()!=='BORRAR')return avisar('No se borró nada. Tenías que escribir BORRAR.');
+        b.disabled=true;avisar('Borrando…');try{await db.cero();avisar('Listo. Todo quedó en cero.')}catch(x){avisar(mensajeError(x))}b.disabled=false}
+      else{const r=await preguntar('Ya empezamos de verdad','<p>Desde ahora las ventas no se podrán borrar, solo anular. Este cambio no se puede devolver desde la app. Si todavía hay ventas de prueba, bórralas primero.</p>',[['Volver',''],['Sí, empezar','si','pri']]);
+        if(r.v==='si')try{await db.enUso();avisar('Listo. Las ventas quedaron protegidas.')}catch(x){avisar(mensajeError(x))}}};
+  }
   if(S.demo||S.drive){
     const g=crear(p,'<section class="panel"><h2>Fotos de comprobantes</h2><p>Se guardan en el Google Drive de la panadería, en la carpeta <b>Puerto Pan comprobantes</b>, ordenadas por año y mes. Si el Drive se llena, se compra más espacio en Google One y la app sigue igual.</p><div data-fd style="margin-top:10px"></div></section>');
-    return()=>{const n=S.fotosPend||0;$('[data-fd]',g).innerHTML=S.demo?'<span class="et pe" style="white-space:normal">En la práctica las fotos no se suben a Drive.</span>':S.fallaDrive?`<span class="et ma" style="white-space:normal">No se pudieron pasar las fotos a Drive (${esc(S.fallaDrive)}). Están guardadas en Firebase y se intenta de nuevo cada minuto y medio.</span>`:n?`<span class="et pe">${n} foto(s) pasando a Drive</span>`:'<span class="et ok">Todas las fotos están en Drive</span>'};
+    return()=>{pc&&pc();const n=S.fotosPend||0;$('[data-fd]',g).innerHTML=S.demo?'<span class="et pe" style="white-space:normal">En la práctica las fotos no se suben a Drive.</span>':S.fallaDrive?`<span class="et ma" style="white-space:normal">No se pudieron pasar las fotos a Drive (${esc(S.fallaDrive)}). Están guardadas en Firebase y se intenta de nuevo cada minuto y medio.</span>`:n?`<span class="et pe">${n} foto(s) pasando a Drive</span>`:'<span class="et ok">Todas las fotos están en Drive</span>'};
   }
   const g=crear(p,'<section class="panel"><h2>Fotos de comprobantes</h2><p style="margin-bottom:10px">El espacio gratis de Firebase es limitado. Borrar fotos viejas no borra los movimientos.</p><button data-b>Borrar fotos de hace más de 6 meses</button></section>');
   $('[data-b]',g).onclick=async()=>{const r=await preguntar('Borrar fotos viejas','<p>Se borran para siempre las fotos de hace más de 6 meses. Los movimientos quedan igual.</p>',[['Volver',''],['Borrar fotos','si','no']]);if(r.v==='si')try{avisar(`Se borraron ${await db.purgar(180)} fotos.`)}catch(e){avisar(mensajeError(e))}};
+  return pc;
 },
 foto(p){
   const st={};
@@ -1082,6 +1109,7 @@ service cloud.firestore {
     function equipo() { return duena() || admin(); }
     function nuevo() { return request.resource.data; }
     function cambia() { return nuevo().diff(resource.data).affectedKeys(); }
+    function pruebas() { return get(/databases/$(base)/documents/ajustes/general).data.get('enUso', false) != true; }
     function valido() {
       return nuevo().mod == request.time
         && nuevo().monto is int && nuevo().monto > 0 && nuevo().monto < 1000000000
@@ -1095,7 +1123,7 @@ service cloud.firestore {
       allow update: if valido() && (duena()
         || (admin() && cambia().hasOnly(['anulado', 'motivo', 'anuladoPor', 'mod', 'estado', 'verifPor',
             'verifMs', 'banco', 'medio', 'ref', 'refN', 'categoria', 'partes', 'pagador', 'conFoto', 'alertas', 'deCaja', 'fotoDrive'])));
-      allow delete: if false;
+      allow delete: if duena() && pruebas();
     }
     match /fotos/{id} {
       allow read: if equipo();
@@ -1107,10 +1135,12 @@ service cloud.firestore {
       allow read: if equipo();
       allow create: if equipo();
       allow update: if duena() || (admin() && resource.data.cerrado == false);
+      allow delete: if duena() && pruebas();
     }
     match /ajustes/{id} {
       allow read: if equipo();
-      allow write: if duena();
+      allow create: if duena();
+      allow update: if duena() && (resource.data.get('enUso', false) != true || nuevo().get('enUso', false) == true);
     }
     match /avisos/{id} {
       allow create: if nuevo().clave == '${clave}' && nuevo().usado == false
